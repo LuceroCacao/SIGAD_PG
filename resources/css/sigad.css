@@ -1,0 +1,7 @@
+:root{
+    --corinto:#7A001E; --grisosc:#111827; --gris:#1F2937; --grisTxt:#6B7280; --acento:#FBBF24; --acentoHover:#F59E0B;
+    }
+    body{background:var(--grisosc); color:#E5E7EB}
+    .card{background:var(--gris); border:1px solid rgba(255,255,255,.06); border-radius:1rem}
+    .link-acento{color:var(--acento)}
+    .link-acento:hover{color:var(--acentoHover)}
