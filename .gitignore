@@ -1,6 +1,7 @@
 *.log
 .DS_Store
 .env
+.env.*
 .env.backup
 .env.production
 .phpactor.json
@@ -18,6 +19,10 @@
 /public/storage
 /storage/*.key
 /storage/pail
+/storage/logs
+/storage/framework/cache
+/storage/framework/sessions
+/storage/framework/views
 /vendor
 Homestead.json
 Homestead.yaml

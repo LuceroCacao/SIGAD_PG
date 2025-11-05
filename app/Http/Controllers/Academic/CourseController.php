@@ -3,141 +3,85 @@
 namespace App\Http\Controllers\Academic;
 
 use App\Http\Controllers\Controller;
-use App\Models\Course;
-use App\Models\Student;
-use App\Models\Teacher;
-use App\Models\Grade;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
 
 class CourseController extends Controller
 {
-    // ====== MÉTODOS RESOURCE BÁSICOS ======
-    public function index()
+    /**
+     * GET /api/courses
+     * Devuelve cursos con llaves EXACTAS que el front espera:
+     * id, codigo, nombre, grado
+     */
+    public function apiIndex()
     {
-        $courses = Course::latest()->paginate(15);
-        return view('courses.index', compact('courses'));
-    }
+        try {
+            $rows = DB::table('courses as c')
+                ->leftJoin('grades as g', 'g.id', '=', 'c.grade_id')
+                ->select([
+                    'c.id',
+                    DB::raw('c.codigo as codigo'),
+                    DB::raw('c.nombre as nombre'),
+                    DB::raw('COALESCE(g.nombre, "—") as grado'),
+                    // Campos extra (por si luego los necesitas)
+                    'c.grade_id',
+                    'c.anio',
+                    'c.jornada',
+                    'c.ciclo',
+                ])
+                ->orderBy('c.nombre')
+                ->get();
 
-    public function create()
-    {
-        // Para llenar el <select> de grados en courses/create.blade.php
-        $grades = Grade::select(['id','nombre','seccion','nivel'])
-            ->orderBy('nivel')
-            ->orderBy('nombre')
-            ->orderBy('seccion')
-            ->get();
-
-        return view('courses.create', compact('grades'));
-    }
-
-    public function store(Request $request)
-    {
-        // TODO: tu validación/lógica de guardado
-        // Ejemplo mínimo:
-        // $data = $request->validate([
-        //     'nombre'   => ['required','string','max:255'],
-        //     'grade_id' => ['required','exists:grades,id'],
-        // ]);
-        // Course::create($data);
-        // return redirect()->route('courses.index')->with('success', 'Curso creado.');
-    }
-
-    public function show(Course $course)
-    {
-        return view('courses.show', compact('course'));
-    }
-
-    public function edit(Course $course)
-    {
-        return view('courses.edit', compact('course'));
-    }
-
-    public function update(Request $request, Course $course)
-    {
-        // TODO: tu lógica de actualización
-    }
-
-    public function destroy(Course $course)
-    {
-        // TODO: tu lógica de eliminación
-    }
-
-    // ====== FORM: Asignar docente ======
-    public function assignTeachers(Course $course)
-    {
-        $teachers = Teacher::orderBy('name')->get(['id', 'name']);
-
-        // Si tienes FK teacher_id en courses, pásala para seleccionar por defecto
-        $selected = $course->teacher_id ?? null;
-
-        // Si usas many-to-many:
-        if (method_exists($course, 'teachers')) {
-            $selectedMany = $course->teachers()->pluck('teachers.id')->toArray();
-        } else {
-            $selectedMany = [];
+            return response()->json(['data' => $rows]);
+        } catch (\Throwable $e) {
+            logger()->error('API /courses error', ['msg' => $e->getMessage()]);
+            return response()->json(['message' => 'Error al obtener cursos'], 500);
         }
-
-        return view('courses.assign-teachers', compact('course', 'teachers', 'selected', 'selectedMany'));
     }
 
-    // ====== POST: Guardar docente(s) ======
-    public function assignTeachersUpdate(Request $request, Course $course)
+    /**
+     * POST /api/courses
+     * Crea un curso con defaults seguros (soluciona el error del campo anio).
+     */
+    public function apiStore(Request $request)
     {
-        // Caso A: columna FK courses.teacher_id
-        if (Schema::hasColumn('courses', 'teacher_id')) {
-            $teacherId = $request->input('teacher_id');
-            if ($teacherId && !Teacher::where('id', $teacherId)->exists()) {
-                return back()->with('error', 'Docente inválido')->withInput();
-            }
-            $course->teacher_id = $teacherId ?: null;
-            $course->save();
-        } else {
-            // Caso B: many-to-many (pivot course_teacher)
-            $ids = (array) $request->input('teachers', []);
-            $valid = Teacher::whereIn('id', $ids)->pluck('id')->all();
+        try {
+            $payload = [
+                'codigo'   => $request->input('codigo', $request->input('code')),
+                'nombre'   => $request->input('nombre', $request->input('name')),
+                'grade_id' => $request->input('grade_id'),
+                'anio'     => (int) $request->input('anio', now()->year),
+                'jornada'  => $request->input('jornada', null),
+                'ciclo'    => $request->input('ciclo', null),
+            ];
 
-            if (!method_exists($course, 'teachers')) {
-                return back()->with('error', 'Relación teachers() no definida en Course.');
-            }
-            $course->teachers()->sync($valid);
+            $validated = validator($payload, [
+                'codigo'   => 'nullable|string|max:50|unique:courses,codigo',
+                'nombre'   => 'required|string|max:255',
+                'grade_id' => 'nullable|integer|exists:grades,id',
+                'anio'     => 'required|integer|min:2000|max:2100',
+                'jornada'  => 'nullable|string|max:50',
+                'ciclo'    => 'nullable|string|max:50',
+            ])->validate();
+
+            $id = DB::table('courses')->insertGetId([
+                'codigo'     => $validated['codigo'] ?? null,
+                'nombre'     => $validated['nombre'],
+                'grade_id'   => $validated['grade_id'] ?? null,
+                'anio'       => $validated['anio'],
+                'jornada'    => $validated['jornada'] ?? null,
+                'ciclo'      => $validated['ciclo'] ?? null,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            return response()->json(['message' => 'Curso creado correctamente', 'id' => $id], 201);
+        } catch (\Throwable $e) {
+            logger()->error('API /courses store error', ['msg' => $e->getMessage()]);
+            return response()->json([
+                'message' => 'Error al crear el curso',
+                'error'   => $e->getMessage(),
+            ], 500);
         }
-
-        return back()->with('success', 'Docente(s) asignado(s) correctamente.');
-    }
-
-    // ====== FORM: Inscribir alumnos ======
-    public function enrollStudents(Course $course)
-    {
-        // Lista de alumnos del MISMO grado del curso (evita cruces)
-        $students = Student::where('grade_id', $course->grade_id)
-            ->orderBy('name')
-            ->get(['id', 'name']);
-
-        $selected = method_exists($course, 'students')
-            ? $course->students()->pluck('students.id')->toArray()
-            : [];
-
-        return view('courses.enroll-students', compact('course', 'students', 'selected'));
-    }
-
-    // ====== POST: Guardar alumnos inscritos ======
-    public function enrollStudentsUpdate(Request $request, Course $course)
-    {
-        $ids = (array) $request->input('students', []);
-
-        // limitar a alumnos del grado del curso
-        $validIds = Student::where('grade_id', $course->grade_id)
-            ->whereIn('id', $ids)
-            ->pluck('id')
-            ->all();
-
-        if (!method_exists($course, 'students')) {
-            return back()->with('error', 'Relación students() no definida en Course.');
-        }
-
-        $course->students()->sync($validIds);
-
-        return back()->with('success', 'Alumnos inscritos correctamente.');
     }
 }

@@ -3,101 +3,204 @@
 namespace App\Http\Controllers\Academic;
 
 use App\Http\Controllers\Controller;
-use App\Models\Attendance;
-use App\Models\Homework;
-use App\Models\Student;
-use App\Models\Grade;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Carbon\Carbon;
+use Barryvdh\DomPDF\Facade\Pdf;
 
 class StudentReportController extends Controller
 {
     /**
-     * Pantalla del director para ver historial por alumno.
-     * Muestra select de grados y (vía JS) carga estudiantes.
+     * Intenta parsear una fecha probando múltiples formatos.
+     * Devuelve 'Y-m-d' o la fecha de hoy si no logra parsear.
      */
-    public function index(Request $request)
+    private function parseDateFlexible(?string $rawDate): string
     {
-        $grades = Grade::select(['id','nombre','seccion','nivel'])
-            ->orderBy('nivel')->orderBy('nombre')->orderBy('seccion')->get();
-
-        // Preselección si llega por querystring (&grade_id= / &student_id=)
-        $initialGradeId   = (string)($request->query('grade_id')   ?? ($grades->first()->id ?? ''));
-        $initialStudentId = (string)($request->query('student_id') ?? '');
-
-        return view('reports.history', compact('grades','initialGradeId','initialStudentId'));
-    }
-
-    /**
-     * JSON de historial por alumno (usado por la vista con fetch)
-     * GET /ajax/students/{student}/history
-     */
-    public function history(Student $student)
-    {
-        $attendance = Attendance::query()
-            ->select(['course_id','student_id','date','status','note'])
-            ->where('student_id', $student->id)
-            ->orderByDesc('date')
-            ->limit(1000)
-            ->get()
-            ->load('course:id,nombre');
-
-        $homeworks = Homework::query()
-            ->select(['course_id','student_id','date','status','note'])
-            ->where('student_id', $student->id)
-            ->orderByDesc('date')
-            ->limit(1000)
-            ->get()
-            ->load('course:id,nombre');
-
-        return response()->json([
-            'student'    => ['id'=>$student->id, 'nombre'=>$student->name],
-            'attendance' => $attendance->map(fn($a)=>[
-                'date'   => $a->date?->format('Y-m-d'),
-                'curso'  => $a->course->nombre ?? (string)$a->course_id,
-                'status' => $a->status,
-                'note'   => $a->note,
-            ]),
-            'homeworks'  => $homeworks->map(fn($h)=>[
-                'date'   => $h->date?->format('Y-m-d'),
-                'curso'  => $h->course->nombre ?? (string)$h->course_id,
-                'status' => $h->status,
-                'note'   => $h->note,
-            ]),
-        ]);
-    }
-
-    /**
-     * PDF del historial (si tienes barryvdh/laravel-dompdf instalado)
-     * GET /reports/history/pdf?student=ID
-     */
-    public function historyPdf(Request $request)
-    {
-        $studentId = (int)$request->query('student');
-        abort_unless($studentId > 0, 404);
-
-        $student = Student::selectRaw('id, name as nombre, grade_id')
-            ->with(['grade:id,nombre,seccion,nivel'])
-            ->findOrFail($studentId);
-
-        $attendance = Attendance::where('student_id',$studentId)
-            ->orderByDesc('date')->limit(1000)->get()->load('course:id,nombre');
-
-        $homeworks  = Homework::where('student_id',$studentId)
-            ->orderByDesc('date')->limit(1000)->get()->load('course:id,nombre');
-
-        $html = view('reports.history-pdf', compact('student','attendance','homeworks'))->render();
-
-        if (class_exists(\Dompdf\Dompdf::class)) {
-            $dompdf = new \Dompdf\Dompdf();
-            $dompdf->loadHtml($html);
-            $dompdf->setPaper('letter','portrait');
-            $dompdf->render();
-            return response($dompdf->output(), 200, [
-                'Content-Type' => 'application/pdf',
-                'Content-Disposition' => 'inline; filename="historial-alumno-'.$student->id.'.pdf"'
-            ]);
+        if (!$rawDate || trim($rawDate) === '') {
+            return now()->toDateString();
         }
 
-        return response($html);
+        $rawDate = trim($rawDate);
+
+        $formats = [
+            'Y-m-d',   // 2025-06-01
+            'd/m/Y',   // 01/06/2025
+            'm/d/Y',   // 06/01/2025 (por si el navegador lo envía así)
+            'd-m-Y',   // 01-06-2025
+            'm-d-Y',   // 06-01-2025
+        ];
+
+        foreach ($formats as $fmt) {
+            try {
+                return Carbon::createFromFormat($fmt, $rawDate)->format('Y-m-d');
+            } catch (\Throwable $e) {
+                // intento siguiente formato
+            }
+        }
+
+        // última salvada: intenta parse libre
+        try {
+            return Carbon::parse($rawDate)->format('Y-m-d');
+        } catch (\Throwable $e) {
+            return now()->toDateString();
+        }
+    }
+
+    /**
+     * POST /api/student-reports
+     * Crear un reporte individual (inasistencia / no entrega).
+     */
+    public function apiStore(Request $request)
+    {
+        try {
+            $data = $request->validate([
+                'student_id'   => ['required', 'integer', 'exists:students,id'],
+                'course_id'    => ['nullable', 'integer', 'exists:courses,id'],
+                'kind'         => ['required', 'in:absence,no_delivery'],
+                'report_date'  => ['nullable', 'string'],
+                'description'  => ['nullable', 'string', 'max:500'],
+            ]);
+
+            // Parse seguro de la fecha
+            $reportDate = $this->parseDateFlexible($data['report_date'] ?? null);
+
+            // Insert
+            $id = DB::table('student_reports')->insertGetId([
+                'student_id'  => $data['student_id'],
+                'course_id'   => $data['course_id'] ?? null,
+                'kind'        => $data['kind'],
+                'description' => $data['description'] ?? null,
+                'report_date' => $reportDate,
+                'created_at'  => now(),
+                'updated_at'  => now(),
+            ]);
+
+            // Devuelvo el registro recién creado con joins mínimos
+            $created = DB::table('student_reports as r')
+                ->leftJoin('students as s', 's.id', '=', 'r.student_id')
+                ->leftJoin('courses as c', 'c.id', '=', 'r.course_id')
+                ->select(
+                    'r.id',
+                    'r.kind',
+                    'r.description',
+                    'r.report_date',
+                    'r.created_at',
+                    's.id as student_id',
+                    's.personal_code as student_code',
+                    's.name as student_name',
+                    'c.id as course_id',
+                    'c.nombre as course_name'
+                )
+                ->where('r.id', $id)
+                ->first();
+
+            return response()->json(['data' => $created], 201);
+
+        } catch (\Throwable $e) {
+            Log::error('API /student-reports store error', ['msg' => $e->getMessage()]);
+            return response()->json([
+                'message' => 'No se pudo crear el reporte.',
+                'error'   => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * GET /api/student-reports/{id}
+     * Historial por alumno.
+     */
+    public function apiShow($studentId)
+    {
+        try {
+            $student = DB::table('students as s')
+                ->leftJoin('grades as g', 'g.id', '=', 's.grade_id')
+                ->select(
+                    's.id',
+                    's.personal_code',
+                    's.name',
+                    'g.id as grade_id',
+                    'g.nombre as grade_name',
+                    'g.nivel as grade_level'
+                )
+                ->where('s.id', $studentId)
+                ->first();
+
+            if (!$student) {
+                return response()->json(['message' => 'Alumno no encontrado.'], 404);
+            }
+
+            $reports = DB::table('student_reports as r')
+                ->leftJoin('courses as c', 'c.id', '=', 'r.course_id')
+                ->select(
+                    'r.id', 'r.kind', 'r.description', 'r.report_date', 'r.created_at',
+                    'c.id as course_id', 'c.nombre as course_name'
+                )
+                ->where('r.student_id', $studentId)
+                ->orderBy('r.report_date', 'desc')
+                ->orderBy('r.id', 'desc')
+                ->get();
+
+            return response()->json([
+                'student' => $student,
+                'reports' => $reports,
+            ]);
+
+        } catch (\Throwable $e) {
+            Log::error('API /student-reports show error', ['msg' => $e->getMessage()]);
+            return response()->json(['message' => 'Error al obtener historial.'], 500);
+        }
+    }
+
+    /**
+     * GET /api/student-reports/{id}/pdf
+     * Genera el PDF del historial del alumno {id}.
+     */
+    public function historyPdf($studentId)
+    {
+        try {
+            $student = DB::table('students as s')
+                ->leftJoin('grades as g', 'g.id', '=', 's.grade_id')
+                ->select(
+                    's.id',
+                    's.personal_code',
+                    's.name',
+                    'g.nombre as grade_name',
+                    'g.nivel as grade_level'
+                )
+                ->where('s.id', $studentId)
+                ->first();
+
+            if (!$student) {
+                return response()->json(['message' => 'Alumno no encontrado.'], 404);
+            }
+
+            $reports = DB::table('student_reports as r')
+                ->leftJoin('courses as c', 'c.id', '=', 'r.course_id')
+                ->select(
+                    'r.kind',
+                    'r.description',
+                    'r.report_date',
+                    'r.created_at',
+                    'c.nombre as course_name'
+                )
+                ->where('r.student_id', $studentId)
+                ->orderBy('r.report_date', 'desc')
+                ->orderBy('r.id', 'desc')
+                ->get();
+
+            $pdf = Pdf::loadView('pdf.student_history', [
+                'student' => $student,
+                'reports' => $reports,
+                'generated_at' => now(),
+            ])->setPaper('letter');
+
+            $filename = 'historial_'.$student->personal_code.'.pdf';
+            return $pdf->download($filename);
+
+        } catch (\Throwable $e) {
+            Log::error('API /student-reports pdf error', ['msg' => $e->getMessage()]);
+            return response()->json(['message' => 'No se pudo generar el PDF.'], 500);
+        }
     }
 }

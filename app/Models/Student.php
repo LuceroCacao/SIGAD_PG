@@ -11,6 +11,7 @@ class Student extends Model
 
     // Campos reales en la tabla
     protected $fillable = [
+        'carnet',
         'name',
         'personal_code',
         'grade_id',

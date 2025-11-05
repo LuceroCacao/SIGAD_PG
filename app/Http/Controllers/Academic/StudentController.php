@@ -4,112 +4,171 @@ namespace App\Http\Controllers\Academic;
 
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use Symfony\Component\HttpFoundation\StreamedResponse;
-use Maatwebsite\Excel\Facades\Excel;
-use Maatwebsite\Excel\Excel as ExcelFormat;
-use App\Imports\StudentsImport;
+use Illuminate\Support\Facades\DB;
 use App\Models\Student;
-use App\Models\Grade;
+use Maatwebsite\Excel\Facades\Excel;
 
 class StudentController extends Controller
 {
-    public function index(Request $request)
+    /**
+     * GET /api/students
+     * Respuesta: { data: [ {id, code, name, grade}, ... ] }
+     */
+    public function apiIndex()
     {
-        $query = Student::query()->latest();
+        try {
+            $students = DB::table('students as s')
+                ->leftJoin('grades as g', 'g.id', '=', 's.grade_id')
+                ->select([
+                    's.id',
+                    DB::raw('s.personal_code as code'),
+                    's.name',
+                    DB::raw('COALESCE(g.nombre, "Sin grado") as grade'),
+                ])
+                ->orderBy('s.name')
+                ->get();
 
-        if ($request->filled('grade_id')) {
-            $query->where('grade_id', $request->grade_id);
+            return response()->json(['data' => $students]);
+        } catch (\Throwable $e) {
+            logger()->error('API /students error', ['msg' => $e->getMessage()]);
+            return response()->json(['message' => 'Error al obtener alumnos'], 500);
         }
-
-        if ($request->filled('q')) {
-            $q = $request->q;
-            $query->where(function ($s) use ($q) {
-                $s->where('name', 'like', "%{$q}%")
-                  ->orWhere('personal_code', 'like', "%{$q}%");
-            });
-        }
-
-        $students = $query->paginate(10)->withQueryString();
-        $grades   = Grade::orderBy('nivel')->orderBy('nombre')->orderBy('seccion')->get();
-
-        return view('students.index', compact('students','grades'));
     }
 
-    public function create()
+    /**
+     * GET /api/students/template
+     * Descarga CSV ejemplo.
+     */
+    public function template()
     {
-        $grades = Grade::orderBy('nivel')->orderBy('nombre')->orderBy('seccion')->get();
-        $student = new Student();
-        return view('students.create', compact('grades','student'));
+        $headers = [
+            'Content-Type'        => 'text/csv; charset=UTF-8',
+            'Content-Disposition' => 'attachment; filename=alumnos_template.csv',
+        ];
+
+        $callback = function () {
+            $out = fopen('php://output', 'w');
+            fprintf($out, chr(0xEF).chr(0xBB).chr(0xBF));
+            // Encabezados compatibles
+            fputcsv($out, ['personal_code', 'name', 'grade_id', 'grade']);
+            // Ejemplos
+            fputcsv($out, ['STU001', 'Apellido, Nombre', '3', '']);        // usando grade_id
+            fputcsv($out, ['STU002', 'Otro Alumno', '', 'Primero A']);     // usando grade como texto
+            fclose($out);
+        };
+
+        return response()->stream($callback, 200, $headers);
     }
 
-    public function store(Request $request)
-    {
-        $request->validate([
-            'name'          => 'required|string|max:120',
-            'personal_code' => 'required|string|max:50|unique:students,personal_code',
-            'grade_id'      => 'nullable|exists:grades,id',
-        ]);
-
-        Student::create($request->only('name','personal_code','grade_id'));
-
-        return redirect()->route('students.index')->with('ok','Estudiante creado.');
-    }
-
-    public function show(Student $student)
-    {
-        return view('students.show', compact('student'));
-    }
-
-    public function edit(Student $student)
-    {
-        $grades = Grade::orderBy('nivel')->orderBy('nombre')->orderBy('seccion')->get();
-        return view('students.edit', compact('student','grades'));
-    }
-
-    public function update(Request $request, Student $student)
-    {
-        $request->validate([
-            'name'          => 'required|string|max:120',
-            'personal_code' => 'required|string|max:50|unique:students,personal_code,' . $student->id,
-            'grade_id'      => 'nullable|exists:grades,id',
-        ]);
-
-        $student->update($request->only('name','personal_code','grade_id'));
-
-        return redirect()->route('students.index')->with('ok','Estudiante actualizado.');
-    }
-
-    public function destroy(Student $student)
-    {
-        $student->delete();
-        return back()->with('ok','Estudiante eliminado.');
-    }
-
-    // -------- Importar desde Excel
+    /**
+     * POST /api/students/import
+     * Lee CSV/XLSX y crea/actualiza alumnos + asigna grado.
+     *
+     * Columnas aceptadas (cualquiera de estas variantes):
+     * - Código: personal_code | codigo_personal | codigo
+     * - Nombre: name | nombre
+     * - Grado:  grade_id | grado_id (numérico)  Ó  grade | grado (texto, ej. "Primero A")
+     */
     public function import(Request $request)
     {
         $request->validate([
-            'file' => ['required','file','mimes:xlsx,xls'],
+            'file' => 'required|file|mimes:csv,txt,xlsx,xls',
         ]);
 
         try {
-            Excel::import(new StudentsImport, $request->file('file'));
-            return back()->with('ok', 'Estudiantes importados correctamente.');
+            $collection = Excel::toCollection(null, $request->file('file'));
+            if ($collection->isEmpty()) {
+                return response()->json(['message' => 'El archivo está vacío'], 422);
+            }
+
+            $sheet = $collection[0];
+            $inserted = 0;
+            $updated  = 0;
+
+            DB::beginTransaction();
+
+            foreach ($sheet as $row) {
+                // Normaliza a array y llaves minúsculas
+                $r = array_change_key_case((array) $row, CASE_LOWER);
+
+                $name = $r['name'] ?? $r['nombre'] ?? null;
+                $code = $r['personal_code'] ?? $r['codigo_personal'] ?? $r['codigo'] ?? null;
+
+                if (!$name || !$code) {
+                    // fila sin datos necesarios → saltar
+                    continue;
+                }
+
+                // Resolver grade_id
+                $gradeId = null;
+
+                // 1) numérico directo
+                if (isset($r['grade_id']) && is_numeric($r['grade_id'])) {
+                    $gradeId = (int) $r['grade_id'];
+                } elseif (isset($r['grado_id']) && is_numeric($r['grado_id'])) {
+                    $gradeId = (int) $r['grado_id'];
+                } else {
+                    // 2) texto "grade"/"grado" → buscar por nombre+sección
+                    $gradeText = trim(($r['grade'] ?? $r['grado'] ?? ''));
+                    if ($gradeText !== '') {
+                        $nombre  = $gradeText;
+                        $seccion = null;
+
+                        $parts = preg_split('/\s+/', $gradeText);
+                        if (count($parts) >= 2) {
+                            $possibleSection = strtoupper(end($parts));
+                            if (preg_match('/^[A-Z0-9]$/', $possibleSection)) {
+                                array_pop($parts);
+                                $nombre  = trim(implode(' ', $parts));
+                                $seccion = $possibleSection;
+                            }
+                        }
+
+                        $q = DB::table('grades')->where('nombre', $nombre);
+                        if ($seccion !== null) {
+                            $q->where('seccion', $seccion);
+                        }
+                        $gid = $q->value('id');
+                        if ($gid) {
+                            $gradeId = (int) $gid;
+                        }
+                    }
+                }
+
+                // upsert por personal_code
+                $student = Student::where('personal_code', (string) $code)->first();
+
+                if ($student) {
+                    $student->name = trim($name);
+                    // si no vino grado, no tocar el existente; si vino, actualizar
+                    if (!is_null($gradeId)) {
+                        $student->grade_id = $gradeId;
+                    }
+                    $student->save();
+                    $updated++;
+                } else {
+                    DB::table('students')->insert([
+                        'personal_code' => (string) $code,
+                        'name'          => trim($name),
+                        'grade_id'      => $gradeId, // puede ser null
+                        'created_at'    => now(),
+                        'updated_at'    => now(),
+                    ]);
+                    $inserted++;
+                }
+            }
+
+            DB::commit();
+
+            return response()->json([
+                'message'  => 'Importación completada',
+                'inserted' => $inserted,
+                'updated'  => $updated,
+            ]);
         } catch (\Throwable $e) {
-            Log::error('Import students failed: '.$e->getMessage());
-            return back()->with('error', 'No se pudo importar el archivo. Verifica el formato.');
+            DB::rollBack();
+            logger()->error('Import students error', ['msg' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
+            return response()->json(['message' => 'No se pudo importar el archivo. Revisa el formato y los encabezados.'], 500);
         }
-    }
-
-    // -------- Descargar plantilla XLSX (encabezados correctos)
-    public function template()
-    {
-        $export = new class implements \Maatwebsite\Excel\Concerns\FromArray, \Maatwebsite\Excel\Concerns\WithHeadings {
-            public function array(): array { return []; }
-            public function headings(): array { return ['name','personal_code']; }
-        };
-
-        return Excel::download($export, 'plantilla_estudiantes.xlsx', ExcelFormat::XLSX);
     }
 }
